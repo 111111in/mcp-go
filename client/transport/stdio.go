@@ -42,7 +42,7 @@ type Stdio struct {
 	cmd              *exec.Cmd
 	cmdFunc          CommandFunc
 	stdin            io.WriteCloser
-	stdinMu          sync.Mutex
+	stdinWriteSlot   chan struct{}
 	stdout           *bufio.Reader
 	stderr           io.ReadCloser
 	stderrWriter     io.Writer
@@ -216,10 +216,11 @@ func NewStdioWithOptions(
 		args:    args,
 		env:     env,
 
-		responses: make(map[string]chan *JSONRPCResponse),
-		done:      make(chan struct{}),
-		ctx:       context.Background(),
-		logger:    slog.Default(),
+		stdinWriteSlot: make(chan struct{}, 1),
+		responses:      make(map[string]chan *JSONRPCResponse),
+		done:           make(chan struct{}),
+		ctx:            context.Background(),
+		logger:         slog.Default(),
 	}
 
 	for _, opt := range opts {
@@ -235,6 +236,7 @@ func NewStdioWithOptions(
 func NewIO(input io.Reader, output io.WriteCloser, logging io.ReadCloser) *Stdio {
 	return &Stdio{
 		stdin:          output,
+		stdinWriteSlot: make(chan struct{}, 1),
 		stdout:         bufio.NewReader(input),
 		stderr:         logging,
 		resourcesReady: true,
@@ -687,15 +689,9 @@ func (c *Stdio) SendRequest(
 		c.mu.Unlock()
 	}
 
-	// Send request. stdinMu serializes frame writes so concurrent
-	// SendRequest/SendNotification/sendResponse calls cannot interleave
-	// JSON-RPC lines on the subprocess's stdin.
-	c.stdinMu.Lock()
-	_, err = c.stdin.Write(requestBytes)
-	c.stdinMu.Unlock()
-	if err != nil {
+	if err := c.writeFrame(ctx, requestBytes, "request"); err != nil {
 		deleteResponseChan()
-		return nil, fmt.Errorf("failed to write request: %w", err)
+		return nil, err
 	}
 
 	select {
@@ -740,13 +736,31 @@ func (c *Stdio) SendNotification(
 	}
 	notificationBytes = append(notificationBytes, '\n')
 
-	c.stdinMu.Lock()
-	_, err = c.stdin.Write(notificationBytes)
-	c.stdinMu.Unlock()
-	if err != nil {
-		return fmt.Errorf("failed to write notification: %w", err)
-	}
+	return c.writeFrame(ctx, notificationBytes, "notification")
+}
 
+// writeFrame serializes stdin writes so JSON-RPC frames cannot interleave.
+// A caller can cancel its wait for the write slot without writing a frame.
+func (c *Stdio) writeFrame(ctx context.Context, frame []byte, kind string) error {
+	select {
+	case <-c.done:
+		return ErrTransportClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	case c.stdinWriteSlot <- struct{}{}:
+	}
+	defer func() { <-c.stdinWriteSlot }()
+
+	// The slot and a cancellation signal can both be ready.
+	if c.isClosed() {
+		return ErrTransportClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := c.stdin.Write(frame); err != nil {
+		return fmt.Errorf("failed to write %s: %w", kind, err)
+	}
 	return nil
 }
 
@@ -822,14 +836,7 @@ func (c *Stdio) sendResponse(response JSONRPCResponse) {
 	}
 	responseBytes = append(responseBytes, '\n')
 
-	c.stdinMu.Lock()
-	if c.isClosed() {
-		c.stdinMu.Unlock()
-		return
-	}
-	_, err = c.stdin.Write(responseBytes)
-	c.stdinMu.Unlock()
-	if err != nil && !c.isClosed() {
+	if err := c.writeFrame(context.Background(), responseBytes, "response"); err != nil && !c.isClosed() {
 		c.logger.Error("Error writing response", "err", err)
 	}
 }
