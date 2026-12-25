@@ -877,7 +877,9 @@ func TestStdio_Close_KillsHungChildOnWindows(t *testing.T) {
 	}()
 
 	select {
-	case <-closeErrCh:
+	case err := <-closeErrCh:
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
 	case <-time.After(deadline):
 		t.Fatalf("Close() did not return within %s", deadline)
 	}

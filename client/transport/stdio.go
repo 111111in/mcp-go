@@ -457,7 +457,10 @@ func (c *Stdio) Close() error {
 				closeErr = fmt.Errorf("failed to close stdin: %w", err)
 			}
 		}
-		if c.stderr != nil {
+		// Cmd.Wait closes the pipes it created after the child exits.
+		// Closing its stderr here can block on a pending read on Windows,
+		// keeping Close from reaching the termination path.
+		if c.cmd == nil && c.stderr != nil {
 			if err := c.stderr.Close(); err != nil && closeErr == nil {
 				closeErr = fmt.Errorf("failed to close stderr: %w", err)
 			}
